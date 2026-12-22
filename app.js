@@ -1,1172 +1,515 @@
-// ==================== 뷰포트 높이 계산 (크롬북/모바일 대응) ====================
-function setAppHeight() {
-  const vh = window.innerHeight;
-  document.documentElement.style.setProperty('--app-height', `${vh}px`);
-}
+(function () {
+  'use strict';
+  const E = window.HeroGame;
+  const A = window.HeroArt;
+  const D = window.HeroData;
+  const icon = window.heroIcon;
+  const sole = window.heroPrint;
+  const $ = selector => document.querySelector(selector);
+  const app = $('#app');
+  const popup = $('#popup');
+  const stages = [['profile', '프로필'], ['chat', '대화'], ['pledge', '약속'], ['cleanup', '발자국']];
+  const clean = s => String(s).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[ch]);
+  let run, audio, lastFocus;
+  let nick = E.nickname();
+  let previous = [];
+  let sound = false;
+  let composing = false;
+  let tiles = null;
+  let draft = '';
+  let saving = false;
+  let storage;
+  try { storage = window.localStorage; } catch { /* 차단된 환경에서도 게임을 계속한다. */ }
+  const announce = message => { $('#announce').textContent = message; };
 
-window.addEventListener('resize', setAppHeight);
-window.addEventListener('orientationchange', () => {
-  setTimeout(setAppHeight, 100);
-});
-setAppHeight();
-
-// 가상 키보드 감지
-let initialHeight = window.innerHeight;
-window.addEventListener('resize', () => {
-  const currentHeight = window.innerHeight;
-  const isKeyboardOpen = currentHeight < initialHeight * 0.75;
-  document.body.classList.toggle('keyboard-open', isKeyboardOpen);
-  
-  if (isKeyboardOpen) {
-    const activeElement = document.activeElement;
-    if (activeElement && activeElement.tagName === 'INPUT') {
-      setTimeout(() => {
-        activeElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 100);
-    }
+  function play(kind = 'hit') {
+    if (!sound) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audio ||= new AC();
+      if (audio.state === 'suspended') audio.resume().catch(() => {});
+      const notes = { hit: [523, 784], click: [659], try: [440, 370], win: [523, 659, 784, 1047] }[kind];
+      notes.forEach((note, i) => {
+        const wave = audio.createOscillator();
+        const amp = audio.createGain();
+        const start = audio.currentTime + i * 0.085;
+        wave.frequency.value = note;
+        wave.type = 'sine';
+        amp.gain.setValueAtTime(0.0001, start);
+        amp.gain.exponentialRampToValueAtTime(0.09, start + 0.012);
+        amp.gain.exponentialRampToValueAtTime(0.0001, start + 0.25);
+        wave.connect(amp).connect(audio.destination);
+        wave.start(start);
+        wave.stop(start + 0.26);
+      });
+    } catch { announce('이 기기에서는 효과음을 재생할 수 없어.'); }
   }
-});
 
-// ==================== CONFIG & STATE ====================
-
-const gameState = {
-  playerName: '',
-  level: 1,
-  xp: 0,
-  score: 0,
-  hp: 100,
-  maxHp: 100,
-  startTime: null,
-  endTime: null,
-  currentStage: 0,
-  stage1Found: 0,
-  quizIndex: 0,
-  quizCorrect: 0,
-  quizAttempts: 0,
-  currentCorrectIndex: 0, // 섞인 퀴즈에서 정답 위치
-  // Stage 4
-  currentWave: 0,
-  footprintsRemaining: 0,
-  waveStartTime: null,
-  stage4Score: 0,
-  // 점수 계산 내역
-  scoreBreakdown: {
-    stage1: 0,
-    stage2: 0,
-    stage3: 0,
-    stage4: 0,
-    timeBonus: 0,
-    penalty: 0
+  function control(key, glyph, label, show = false, extra = '') {
+    return `<button type="button" class="control${show ? ' labeled' : ''}" data-act="${key}" aria-label="${label}" title="${label}" ${extra}>
+      ${icon(glyph)}${show ? `<span>${label}</span>` : ''}</button>`;
   }
-};
-
-const quizData = [
-  {
-    question: "🤔 모르는 사람이 온라인에서 '어디 살아?'라고 물어봤어요. 어떻게 해야 할까요?",
-    options: [
-      "정확한 주소를 알려준다",
-      "대략적인 동네 이름만 알려준다",
-      "대답하지 않고 무시한다",
-      "가짜 주소를 알려준다"
-    ],
-    correct: 2,
-    feedback: "모르는 사람에게는 어떤 위치 정보도 알려주면 안 돼요."
-  },
-  {
-    question: "📸 친구가 내 사진을 SNS에 올리려고 해요. 어떻게 해야 할까요?",
-    options: [
-      "아무 말 없이 그냥 둔다",
-      "올려도 되는지 먼저 물어봐 달라고 한다",
-      "화를 내며 절대 안 된다고 한다",
-      "나도 친구 사진을 마음대로 올린다"
-    ],
-    correct: 1,
-    feedback: "다른 사람의 사진을 올릴 때는 반드시 허락을 받아야 해요."
-  },
-  {
-    question: "🔐 좋은 비밀번호는 어떤 것일까요?",
-    options: [
-      "내 생일 (예: 20150523)",
-      "간단한 숫자 (예: 123456)",
-      "영문+숫자+특수문자 조합",
-      "내 이름 (예: minsu)"
-    ],
-    correct: 2,
-    feedback: "복잡한 조합의 비밀번호가 가장 안전해요."
-  },
-  {
-    question: "📧 모르는 사람에게서 '경품 당첨' 메시지가 왔어요. 어떻게 할까요?",
-    options: [
-      "링크를 클릭해서 확인한다",
-      "개인정보를 입력해서 경품을 받는다",
-      "무시하거나 부모님께 알린다",
-      "친구들에게 공유한다"
-    ],
-    correct: 2,
-    feedback: "이런 메시지는 대부분 사기예요. 절대 클릭하지 마세요!"
-  },
-  {
-    question: "💬 온라인 게임에서 누군가 '실제로 만나자'고 해요. 어떻게 할까요?",
-    options: [
-      "재미있을 것 같아서 만난다",
-      "부모님 몰래 만난다",
-      "절대 만나지 않고 부모님께 알린다",
-      "친구와 함께 가면 괜찮다"
-    ],
-    correct: 2,
-    feedback: "온라인에서 만난 사람을 실제로 만나면 매우 위험해요!"
+  const audioButton = () => control('sound', sound ? 'sound' : 'quiet', sound ? '소리 끄기' : '소리 켜기');
+  const stepButton = (text, action = 'next', style = '') =>
+    `<button type="button" class="primary ${style}" data-act="${action}">${text}${icon('next')}</button>`;
+  const mark = () => `<div class="logomark" aria-hidden="true">${sole()}${sole()}</div>`;
+  const brand = () => `<div class="brand">${mark()}<span>디지털 발자국 <b>히어로즈</b></span></div>`;
+  function header() {
+    const index = stages.findIndex(([id]) => id === run.stage);
+    return `<header class="mast">
+      ${brand()}
+      ${index === -1 ? '' : `<ol class="stages" aria-label="미션 진행">
+        ${stages.map(([id, label], i) => `<li ${i === index ? 'aria-current="step"' : ''} class="${i < index ? 'done' : ''}">
+        <span>${i < index ? icon('check') + '<span class="sr">완료</span>' : i + 1}</span>${label}</li>`).join('')}</ol>`}
+      <div class="tools">${audioButton()}${index === -1 ? control('history', 'crown', '기록', true) : control('help', 'question', '도움말')}${control('home', 'home', '첫 화면')}</div>
+    </header>`;
   }
-];
 
-const npcData = [
-  { name: "🤖 사이버가디언", level: 5, score: 2500, time: "01:45", date: "2024-01-15" },
-  { name: "🦸 디지털히어로", level: 4, score: 2100, time: "02:10", date: "2024-01-14" },
-  { name: "🛡️ 보안마스터", level: 4, score: 1800, time: "02:30", date: "2024-01-13" }
-];
-
-// 디지털 발자국 데이터
-const footprintData = {
-  // 제거해야 하는 디지털 발자국
-  dangers: [
-    { emoji: '👣', name: '디지털 발자국' },
-    { emoji: '📍', name: '위치 기록' },
-    { emoji: '🔍', name: '검색 기록' },
-    { emoji: '💬', name: '채팅 기록' },
-    { emoji: '📸', name: '사진 기록' },
-    { emoji: '🛒', name: '구매 기록' },
-    { emoji: '👁️', name: '방문 기록' },
-    { emoji: '📧', name: '이메일 기록' },
-    { emoji: '🎮', name: '게임 로그' },
-    { emoji: '📱', name: '앱 사용기록' },
-    { emoji: '🌐', name: '브라우저 기록' },
-    { emoji: '📝', name: '작성 글' }
-  ],
-  // 누르면 안되는 안전한 것들
-  safes: [
-    { emoji: '🛡️', name: '보안 설정' },
-    { emoji: '🔐', name: '비밀번호 변경' },
-    { emoji: '✅', name: '2단계 인증' },
-    { emoji: '💚', name: '개인정보 보호' },
-    { emoji: '⭐', name: '안전한 검색' },
-    { emoji: '🔒', name: '화면 잠금' }
-  ]
-};
-
-// 웨이브 설정 (더 많이!)
-const waveConfig = [
-  { wave: 1, dangers: 8, safes: 3, label: '1차 웨이브', color: 'wave-1' },
-  { wave: 2, dangers: 12, safes: 5, label: '2차 웨이브', color: 'wave-2' },
-  { wave: 3, dangers: 16, safes: 6, label: '3차 웨이브', color: 'wave-3' }
-];
-
-// 스테이지별 학습 내용
-const stageInfo = {
-  1: {
-    icon: '🔍',
-    title: 'STAGE 1',
-    subtitle: '위험 요소 탐색',
-    content: `
-      <div class="bg-purple-500/20 rounded-lg p-3 border border-purple-500/50">
-        <p class="font-bold text-purple-300 mb-2">🎯 미션</p>
-        <p>SNS 프로필에서 <strong class="text-red-400">위험한 개인정보 3가지</strong>를 찾아 터치하세요!</p>
-      </div>
-      <div class="bg-gray-800 rounded-lg p-3">
-        <p class="font-bold text-yellow-300 mb-2">⚠️ 위험한 정보란?</p>
-        <ul class="list-disc list-inside space-y-1 text-sm">
-          <li>나쁜 사람이 <strong>나를 찾아올 수 있는</strong> 정보</li>
-          <li>나쁜 사람이 <strong>나에게 연락할 수 있는</strong> 정보</li>
-          <li><strong>사기</strong>나 <strong>범죄</strong>에 악용될 수 있는 정보</li>
-        </ul>
-      </div>
-      <div class="bg-green-500/20 rounded-lg p-3 border border-green-500/50">
-        <p class="font-bold text-green-300 mb-2">✅ 안전한 정보</p>
-        <p class="text-sm">취미, 좋아하는 것 등은 공유해도 괜찮아요!</p>
-      </div>
-    `
-  },
-  2: {
-    icon: '❓',
-    title: 'STAGE 2',
-    subtitle: '상황 판단 퀴즈',
-    content: `
-      <div class="bg-blue-500/20 rounded-lg p-3 border border-blue-500/50">
-        <p class="font-bold text-blue-300 mb-2">🎯 미션</p>
-        <p>다양한 상황에서 <strong class="text-cyan-400">올바른 선택</strong>을 해보세요!</p>
-      </div>
-      <div class="bg-gray-800 rounded-lg p-3">
-        <p class="font-bold text-yellow-300 mb-2">💡 기억하세요!</p>
-        <ul class="list-disc list-inside space-y-1 text-sm">
-          <li>모르는 사람에게 <strong>개인정보 알려주지 않기</strong></li>
-          <li>이상한 링크 <strong>클릭하지 않기</strong></li>
-          <li>온라인에서 만난 사람 <strong>실제로 만나지 않기</strong></li>
-          <li>어려운 일은 <strong>부모님께 알리기</strong></li>
-        </ul>
-      </div>
-      <div class="bg-red-500/20 rounded-lg p-3 border border-red-500/50">
-        <p class="font-bold text-red-300 mb-2">🔄 틀려도 괜찮아요!</p>
-        <p class="text-sm">틀리면 다시 도전할 수 있어요. 천천히 생각해보세요!</p>
-      </div>
-    `
-  },
-  3: {
-    icon: '⌨️',
-    title: 'STAGE 3',
-    subtitle: '보안 서약 타이핑',
-    content: `
-      <div class="bg-cyan-500/20 rounded-lg p-3 border border-cyan-500/50">
-        <p class="font-bold text-cyan-300 mb-2">🎯 미션</p>
-        <p>보안 서약 문장을 <strong class="text-purple-400">정확하게 타이핑</strong>하세요!</p>
-      </div>
-      <div class="bg-gray-800 rounded-lg p-3 text-center">
-        <p class="text-xl font-black text-transparent bg-clip-text bg-gradient-to-r from-purple-300 to-cyan-300">"내 정보는 내가 지킨다"</p>
-      </div>
-      <div class="bg-purple-500/20 rounded-lg p-3 border border-purple-500/50">
-        <p class="font-bold text-purple-300 mb-2">✨ 의미</p>
-        <p class="text-sm">내 개인정보를 소중히 여기고, 스스로 지키겠다는 다짐이에요!</p>
-      </div>
-    `
-  },
-  4: {
-    icon: '🧹',
-    title: 'FINAL STAGE',
-    subtitle: '디지털 발자국 지우기',
-    content: `
-      <div class="bg-orange-500/20 rounded-lg p-3 border border-orange-500/50">
-        <p class="font-bold text-orange-300 mb-2">🎯 미션</p>
-        <p><strong class="text-red-400">디지털 발자국</strong>만 찾아서 클릭해 지우세요!</p>
-      </div>
-      <div class="bg-gray-800 rounded-lg p-3">
-        <p class="font-bold text-yellow-300 mb-2">👣 디지털 발자국이란?</p>
-        <p class="text-sm mb-2">인터넷을 사용하면서 남기는 <strong>모든 흔적</strong>이에요:</p>
-        <div class="grid grid-cols-3 gap-1 text-center text-xs">
-          <span>📍 위치</span><span>🔍 검색</span><span>💬 채팅</span>
-          <span>📸 사진</span><span>🛒 구매</span><span>👁️ 방문</span>
+  function landing() {
+    return `<div class="landing">
+      <section class="cover dots">
+        <h1 tabindex="-1">디지털 발자국<span>히어로즈</span></h1>
+        <img class="shoe" src="assets/shoe.svg" alt="" width="595" height="385">
+        <div class="cover-prints" aria-hidden="true">${sole()}${sole()}${sole()}${sole()}</div>
+      </section>
+      <section class="entry">
+        <div class="tools">
+          ${control('history', 'crown', '기기 기록', true)}${control('help', 'question', '게임 방법', true)}${audioButton()}
         </div>
-      </div>
-      <div class="bg-green-500/20 rounded-lg p-3 border border-green-500/50">
-        <p class="font-bold text-green-300 mb-2">🛡️ 안전한 것은 누르지 마세요!</p>
-        <div class="flex flex-wrap gap-2 text-xs">
-          <span class="bg-green-600/30 px-2 py-1 rounded">🛡️ 보안설정</span>
-          <span class="bg-green-600/30 px-2 py-1 rounded">🔐 비밀번호변경</span>
-          <span class="bg-green-600/30 px-2 py-1 rounded">✅ 2단계인증</span>
+        <div id="join" class="join">
+          <div class="buddies" aria-hidden="true">${A.friend}${A.family}${A.gamer}<i></i></div>
+          <h2>준비됐어, <em>히어로?</em></h2>
+          <p>내 정보를 지키는 네 가지 미션에 도전해 봐.</p>
+          <div class="nick-line"><label for="nick">나의 별명</label><span id="nick-tip">진짜 이름은 비밀!</span></div>
+          <div class="nick-input">
+            <input id="nick" type="text" inputmode="text" maxlength="10" spellcheck="false" autocomplete="off" aria-describedby="nick-tip" value="${clean(nick)}" placeholder="별명을 써 줘">
+            <button type="button" data-act="random" aria-label="다른 별명 뽑기" title="다른 별명 뽑기">${icon('dice')}</button>
+          </div>
+          <button type="button" id="start" class="primary jumbo" data-act="start">미션 시작${icon('next')}</button>
         </div>
-      </div>
-      <div class="bg-red-500/20 rounded-lg p-3 border border-red-500/50 text-center">
-        <p class="text-sm"><strong>3개의 웨이브</strong>를 모두 클리어하세요!</p>
-      </div>
-    `
-  }
-};
-
-// ==================== UTILITY FUNCTIONS ====================
-function showToast(message, type = 'success') {
-  const container = document.getElementById('toast-container');
-  const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
-  toast.textContent = message;
-  container.appendChild(toast);
-  
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transition = 'opacity 0.3s';
-    setTimeout(() => toast.remove(), 300);
-  }, 2500);
-}
-
-function formatTime(seconds) {
-  const mins = Math.floor(seconds / 60);
-  const secs = seconds % 60;
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-}
-
-function playSound(type) {
-  try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext) return;
-    
-    const audioCtx = new AudioContext();
-    const oscillator = audioCtx.createOscillator();
-    const gainNode = audioCtx.createGain();
-    
-    oscillator.connect(gainNode);
-    gainNode.connect(audioCtx.destination);
-    
-    const now = audioCtx.currentTime;
-
-    if (type === 'levelup') {
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(523.25, now);
-      oscillator.frequency.setValueAtTime(659.25, now + 0.1);
-      oscillator.frequency.setValueAtTime(783.99, now + 0.2);
-      gainNode.gain.setValueAtTime(0.25, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.5);
-      oscillator.start(now);
-      oscillator.stop(now + 0.5);
-    } else if (type === 'correct') {
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(880, now);
-      gainNode.gain.setValueAtTime(0.15, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
-      oscillator.start(now);
-      oscillator.stop(now + 0.2);
-    } else if (type === 'wrong') {
-      oscillator.type = 'sawtooth';
-      oscillator.frequency.setValueAtTime(150, now);
-      gainNode.gain.setValueAtTime(0.15, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.3);
-      oscillator.start(now);
-      oscillator.stop(now + 0.3);
-    } else if (type === 'click') {
-      oscillator.type = 'triangle';
-      oscillator.frequency.setValueAtTime(600, now);
-      gainNode.gain.setValueAtTime(0.08, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
-      oscillator.start(now);
-      oscillator.stop(now + 0.1);
-    } else if (type === 'countdown') {
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(440, now);
-      gainNode.gain.setValueAtTime(0.1, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
-      oscillator.start(now);
-      oscillator.stop(now + 0.15);
-    } else if (type === 'wave') {
-      oscillator.type = 'square';
-      oscillator.frequency.setValueAtTime(330, now);
-      oscillator.frequency.setValueAtTime(440, now + 0.1);
-      oscillator.frequency.setValueAtTime(550, now + 0.2);
-      gainNode.gain.setValueAtTime(0.15, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.4);
-      oscillator.start(now);
-      oscillator.stop(now + 0.4);
-    }
-  } catch (e) {
-    // Audio not supported
-  }
-}
-
-function shuffleArray(array) {
-  const arr = [...array];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-// ==================== 학습 모달 (X 버튼 방식) ====================
-let modalCloseCallback = null;
-
-function showLearnModal(stageNum, callback) {
-  const info = stageInfo[stageNum];
-  const modal = document.getElementById('learn-modal');
-  const closeBtn = document.getElementById('modal-close-btn');
-  
-  document.getElementById('modal-icon').textContent = info.icon;
-  document.getElementById('modal-title').textContent = info.title;
-  document.getElementById('modal-subtitle').textContent = info.subtitle;
-  document.getElementById('modal-content').innerHTML = info.content;
-  
-  const countdownEl = document.getElementById('countdown-display');
-  let count = 5;
-  countdownEl.textContent = count;
-  
-  // X 버튼 비활성화
-  closeBtn.disabled = true;
-  closeBtn.classList.add('opacity-30');
-  
-  modalCloseCallback = callback;
-  
-  modal.classList.remove('hidden');
-  modal.classList.add('flex');
-  
-  const countdownInterval = setInterval(() => {
-    count--;
-    playSound('countdown');
-    countdownEl.textContent = count;
-    countdownEl.classList.remove('animate-countdown');
-    void countdownEl.offsetWidth;
-    countdownEl.classList.add('animate-countdown');
-    
-    if (count <= 0) {
-      clearInterval(countdownInterval);
-      countdownEl.textContent = '✓';
-      // X 버튼 활성화
-      closeBtn.disabled = false;
-      closeBtn.classList.remove('opacity-30');
-    }
-  }, 1000);
-}
-
-function closeLearnModal() {
-  const modal = document.getElementById('learn-modal');
-  const closeBtn = document.getElementById('modal-close-btn');
-  
-  if (closeBtn.disabled) return;
-  
-  modal.classList.add('hidden');
-  modal.classList.remove('flex');
-  
-  if (modalCloseCallback) {
-    modalCloseCallback();
-    modalCloseCallback = null;
-  }
-}
-
-// ==================== UI UPDATE FUNCTIONS ====================
-function updateHUD() {
-  document.getElementById('hud-name').textContent = gameState.playerName;
-  document.getElementById('hud-level').textContent = gameState.level;
-  document.getElementById('hud-score').textContent = gameState.score;
-  document.getElementById('xp-bar').style.width = `${gameState.xp}%`;
-  document.getElementById('xp-text').textContent = `${gameState.xp}/100`;
-  document.getElementById('hp-bar').style.width = `${(gameState.hp / gameState.maxHp) * 100}%`;
-  document.getElementById('hp-text').textContent = `${gameState.hp}/${gameState.maxHp}`;
-}
-
-function addXP(amount) {
-  gameState.xp += amount;
-  
-  while (gameState.xp >= 100 && gameState.level < 5) {
-    gameState.xp -= 100;
-    gameState.level++;
-    showLevelUp();
-  }
-  
-  if (gameState.level >= 5) {
-    gameState.xp = Math.min(gameState.xp, 100);
-  }
-  
-  updateHUD();
-}
-
-function addScore(amount) {
-  gameState.score += amount;
-  updateHUD();
-}
-
-function takeDamage(amount) {
-  gameState.hp = Math.max(0, gameState.hp - amount);
-  updateHUD();
-  document.getElementById('game-screen').classList.add('animate-shake');
-  setTimeout(() => {
-    document.getElementById('game-screen').classList.remove('animate-shake');
-  }, 500);
-}
-
-function showLevelUp() {
-  playSound('levelup');
-  const overlay = document.getElementById('levelup-overlay');
-  document.getElementById('new-level-display').textContent = `Lv. ${gameState.level}`;
-  overlay.classList.remove('hidden');
-  overlay.classList.add('flex');
-  
-  setTimeout(() => {
-    overlay.classList.add('hidden');
-    overlay.classList.remove('flex');
-  }, 2000);
-}
-
-function showScreen(screenId) {
-  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-  document.getElementById(screenId).classList.add('active');
-  
-  const screen = document.getElementById(screenId);
-  if (screen) {
-    screen.scrollTop = 0;
-  }
-}
-
-function showStage(stageNum) {
-  document.querySelectorAll('.stage').forEach(s => s.classList.add('hidden'));
-  const stage = document.getElementById(`stage${stageNum}`);
-  if (stage) {
-    stage.classList.remove('hidden');
-  }
-  gameState.currentStage = stageNum;
-  
-  const stageContent = document.querySelector('.stage-content');
-  if (stageContent) {
-    stageContent.scrollTop = 0;
-    // Stage 4가 아니면 스크롤 허용
-    if (stageNum !== 4) {
-      stageContent.classList.remove('no-scroll');
-    }
-  }
-}
-
-// ==================== TIMER ====================
-let timerInterval = null;
-
-function startTimer() {
-  gameState.startTime = Date.now();
-  timerInterval = setInterval(() => {
-    const elapsed = Math.floor((Date.now() - gameState.startTime) / 1000);
-    document.getElementById('timer').textContent = formatTime(elapsed);
-  }, 1000);
-}
-
-function stopTimer() {
-  if (timerInterval) {
-    clearInterval(timerInterval);
-    timerInterval = null;
-  }
-  gameState.endTime = Date.now();
-}
-
-function getElapsedTime() {
-  if (gameState.startTime && gameState.endTime) {
-    return Math.floor((gameState.endTime - gameState.startTime) / 1000);
-  }
-  return 0;
-}
-
-// ==================== STAGE 1: FIND DANGERS ====================
-function initStage1() {
-  showLearnModal(1, () => {
-    showStage(1);
-    gameState.stage1Found = 0;
-    document.getElementById('found-count').textContent = '발견: 0/3';
-    
-    ['danger1', 'danger2', 'danger3'].forEach(id => {
-      const el = document.getElementById(id);
-      el.dataset.found = 'false';
-      el.classList.remove('line-through', 'opacity-50');
-      
-      el.ontouchend = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        foundDanger(id);
-      };
-      
-      el.onclick = (e) => {
-        e.stopPropagation();
-        foundDanger(id);
-      };
-    });
-    
-    document.querySelectorAll('.profile-item').forEach(item => {
-      const isSafe = item.dataset.safe === 'true';
-      const dangerElement = item.querySelector('.danger-item');
-      
-      const handleInteraction = (e) => {
-        if (dangerElement && e.target.closest('.danger-item')) {
-          return;
-        }
-        
-        if (isSafe) {
-          wrongClick();
-        } else {
-          wrongClick();
-        }
-      };
-      
-      item.onclick = handleInteraction;
-      item.ontouchend = (e) => {
-        if (!e.target.closest('.danger-item')) {
-          e.preventDefault();
-          handleInteraction(e);
-        }
-      };
-    });
-  });
-}
-
-function foundDanger(id) {
-  const el = document.getElementById(id);
-  if (el.dataset.found === 'true') return;
-  
-  el.dataset.found = 'true';
-  el.classList.add('line-through', 'opacity-50');
-  gameState.stage1Found++;
-  
-  playSound('correct');
-  addXP(30);
-  addScore(300);
-  gameState.scoreBreakdown.stage1 += 300;
-  
-  document.getElementById('found-count').textContent = `${gameState.stage1Found}/3`;
-  
-  showToast(`위험 요소 발견! +300 점수`, 'success');
-  
-  if (gameState.stage1Found >= 3) {
-    setTimeout(() => {
-      showToast('🎉 Stage 1 클리어!', 'success');
-      setTimeout(() => initStage2(), 1500);
-    }, 500);
-  }
-}
-
-function wrongClick() {
-  playSound('wrong');
-  takeDamage(5);
-  addScore(-50);
-  gameState.scoreBreakdown.penalty += 50;
-  showToast('❌ 잘못 터치! -50 점수', 'error');
-}
-
-// ==================== STAGE 2: QUIZ ====================
-function initStage2() {
-  showLearnModal(2, () => {
-    showStage(2);
-    gameState.quizIndex = 0;
-    gameState.quizCorrect = 0;
-    loadQuiz();
-  });
-}
-
-function loadQuiz() {
-  if (gameState.quizIndex >= quizData.length) {
-    showToast(`🎉 Stage 2 클리어! 정답률: ${Math.round((gameState.quizCorrect / quizData.length) * 100)}%`, 'success');
-    setTimeout(() => initStage3(), 1500);
-    return;
-  }
-  
-  gameState.quizAttempts = 0;
-  
-  const quiz = quizData[gameState.quizIndex];
-  document.getElementById('quiz-progress').textContent = `문제: ${gameState.quizIndex + 1}/${quizData.length}`;
-  document.getElementById('quiz-question').textContent = quiz.question;
-  document.getElementById('quiz-feedback').classList.add('hidden');
-  
-  const optionsContainer = document.getElementById('quiz-options');
-  optionsContainer.innerHTML = '';
-  
-  // 보기 순서 랜덤화: 원래 인덱스와 텍스트를 함께 섞기
-  const shuffledOptions = quiz.options.map((option, originalIndex) => ({
-    text: option,
-    originalIndex: originalIndex
-  }));
-  shuffleArray(shuffledOptions);
-  
-  // 섞인 배열에서 정답의 새 위치 찾기
-  gameState.currentCorrectIndex = shuffledOptions.findIndex(opt => opt.originalIndex === quiz.correct);
-  
-  shuffledOptions.forEach((option, displayIndex) => {
-    const btn = document.createElement('button');
-    btn.className = 'quiz-option w-full p-3 md:p-4 text-left cyber-border rounded-xl bg-gray-900/50 transition-all font-medium text-gray-200 text-sm md:text-base';
-    btn.textContent = `${displayIndex + 1}. ${option.text}`;
-    btn.dataset.displayIndex = displayIndex;
-    btn.dataset.originalIndex = option.originalIndex;
-    btn.onclick = () => selectAnswer(displayIndex, btn);
-    btn.ontouchend = (e) => {
-      e.preventDefault();
-      selectAnswer(displayIndex, btn);
-    };
-    optionsContainer.appendChild(btn);
-  });
-}
-
-function selectAnswer(displayIndex, clickedBtn) {
-  const quiz = quizData[gameState.quizIndex];
-  const buttons = document.querySelectorAll('.quiz-option');
-  const feedback = document.getElementById('quiz-feedback');
-  const correctDisplayIndex = gameState.currentCorrectIndex;
-  
-  if (displayIndex === correctDisplayIndex) {
-    buttons.forEach((btn, i) => {
-      btn.disabled = true;
-      btn.onclick = null;
-      btn.ontouchend = null;
-      if (i === correctDisplayIndex) {
-        btn.classList.add('correct');
-      }
-    });
-    
-    playSound('correct');
-    gameState.quizCorrect++;
-    
-    if (gameState.quizAttempts === 0) {
-      addXP(20);
-      addScore(100);
-      gameState.scoreBreakdown.stage2 += 100;
-      feedback.innerHTML = `<p class="text-green-300">✅ 정답! ${quiz.feedback}</p><p class="text-cyan-300 text-sm mt-1">+100 점수</p>`;
-    } else {
-      addXP(10);
-      addScore(50);
-      gameState.scoreBreakdown.stage2 += 50;
-      feedback.innerHTML = `<p class="text-green-300">✅ 정답! ${quiz.feedback}</p><p class="text-yellow-300 text-sm mt-1">+50 점수 (재시도)</p>`;
-    }
-    
-    feedback.className = 'mt-4 p-3 md:p-4 rounded-lg bg-green-500/20 border border-green-500/50 font-bold text-sm md:text-base animate-slide-up';
-    feedback.classList.remove('hidden');
-    
-    setTimeout(() => {
-      feedback.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 100);
-    
-    setTimeout(() => {
-      gameState.quizIndex++;
-      loadQuiz();
-    }, 2000);
-    
-  } else {
-    gameState.quizAttempts++;
-    
-    playSound('wrong');
-    takeDamage(5);
-    addScore(-30);
-    gameState.scoreBreakdown.penalty += 30;
-    
-    clickedBtn.classList.add('wrong', 'wrong-shake');
-    clickedBtn.disabled = true;
-    clickedBtn.onclick = null;
-    clickedBtn.ontouchend = null;
-    
-    feedback.className = 'mt-4 p-3 md:p-4 rounded-lg bg-red-500/20 border border-red-500/50 font-bold text-sm md:text-base animate-slide-up';
-    feedback.innerHTML = `<p class="text-red-300">❌ 틀렸어요! 다시 생각해보세요.</p><p class="text-gray-400 text-sm mt-1">-30 점수</p>`;
-    feedback.classList.remove('hidden');
-    
-    setTimeout(() => {
-      feedback.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 100);
-    
-    setTimeout(() => {
-      feedback.classList.add('hidden');
-    }, 1500);
-  }
-}
-
-// ==================== STAGE 3: TYPING ====================
-function initStage3() {
-  showLearnModal(3, () => {
-    showStage(3);
-    const input = document.getElementById('typing-input');
-    input.value = '';
-    updateTypingProgress();
-    
-    setTimeout(() => {
-      input.focus();
-    }, 300);
-    
-    input.oninput = () => updateTypingProgress();
-  });
-}
-
-function updateTypingProgress() {
-  const target = '내 정보는 내가 지킨다';
-  const input = document.getElementById('typing-input').value;
-  
-  let correct = 0;
-  for (let i = 0; i < input.length && i < target.length; i++) {
-    if (input[i] === target[i]) correct++;
-  }
-  
-  const accuracy = input.length > 0 ? Math.round((correct / input.length) * 100) : 100;
-  const progress = Math.round((correct / target.length) * 100);
-  
-  document.getElementById('accuracy').textContent = `${accuracy}%`;
-  document.getElementById('accuracy').className = `text-xl md:text-2xl font-bold ${accuracy >= 80 ? 'text-green-400' : accuracy >= 50 ? 'text-yellow-400' : 'text-red-400'}`;
-  document.getElementById('typing-progress').textContent = `${progress}%`;
-  document.getElementById('typing-bar').style.width = `${progress}%`;
-  
-  if (input === target) {
-    playSound('levelup');
-    addXP(50);
-    addScore(500);
-    gameState.scoreBreakdown.stage3 += 500;
-    showToast('🎉 Stage 3 클리어! +500 점수', 'success');
-    document.getElementById('typing-input').blur();
-    setTimeout(() => initStage4(), 1500);
-  }
-}
-
-// ==================== STAGE 4: FOOTPRINT REMOVAL ====================
-function initStage4() {
-  showLearnModal(4, () => {
-    showStage(4);
-    // Stage 4는 스크롤 없이 화면에 맞춤
-    document.querySelector('.stage-content').classList.add('no-scroll');
-    gameState.currentWave = 0;
-    gameState.stage4Score = 0;
-    startWave(1);
-  });
-}
-
-function startWave(waveNum) {
-  gameState.currentWave = waveNum;
-  gameState.waveStartTime = Date.now();
-  
-  const config = waveConfig[waveNum - 1];
-  
-  // 웨이브 표시 업데이트
-  const waveIndicator = document.getElementById('wave-indicator');
-  waveIndicator.className = `wave-indicator ${config.color} text-xs md:text-sm`;
-  waveIndicator.innerHTML = `🌊 ${config.label}`;
-  
-  // 남은 발자국 수 표시
-  gameState.footprintsRemaining = config.dangers;
-  updateFootprintCount();
-  
-  // 필드 생성 (약간의 딜레이로 DOM 업데이트 대기)
-  setTimeout(() => {
-    generateFootprintField(config.dangers, config.safes);
-  }, 100);
-  
-  playSound('wave');
-  showToast(`🌊 ${config.label} - 발자국 ${config.dangers}개!`, 'success');
-}
-
-function generateFootprintField(dangerCount, safeCount) {
-  const field = document.getElementById('footprint-field');
-  field.innerHTML = '';
-  
-  const fieldRect = field.getBoundingClientRect();
-  const itemSize = window.innerWidth >= 768 ? 60 : 50;
-  const padding = 10;
-  
-  // 아이템 배열 생성
-  const items = [];
-  
-  // 위험 발자국 추가
-  const shuffledDangers = shuffleArray(footprintData.dangers);
-  for (let i = 0; i < dangerCount; i++) {
-    const danger = shuffledDangers[i % shuffledDangers.length];
-    items.push({ ...danger, type: 'danger' });
-  }
-  
-  // 안전 아이템 추가
-  const shuffledSafes = shuffleArray(footprintData.safes);
-  for (let i = 0; i < safeCount; i++) {
-    const safe = shuffledSafes[i % shuffledSafes.length];
-    items.push({ ...safe, type: 'safe' });
-  }
-  
-  // 섞기
-  const shuffledItems = shuffleArray(items);
-  
-  // 배치된 위치 저장 (겹침 방지)
-  const positions = [];
-  
-  // 필드에 랜덤 배치
-  shuffledItems.forEach((item, index) => {
-    const el = document.createElement('div');
-    el.className = `footprint-item ${item.type}-type`;
-    el.textContent = item.emoji;
-    el.dataset.type = item.type;
-    el.dataset.name = item.name;
-    el.dataset.index = index;
-    
-    // 랜덤 위치 계산 (겹침 최소화)
-    let x, y, attempts = 0;
-    const maxAttempts = 50;
-    
-    do {
-      x = padding + Math.random() * (fieldRect.width - itemSize - padding * 2);
-      y = padding + Math.random() * (fieldRect.height - itemSize - padding * 2);
-      attempts++;
-    } while (isOverlapping(x, y, positions, itemSize * 0.7) && attempts < maxAttempts);
-    
-    positions.push({ x, y });
-    
-    el.style.left = `${x}px`;
-    el.style.top = `${y}px`;
-    el.style.animationDelay = `${index * 0.05}s`;
-    
-    const handleClick = () => handleFootprintClick(el, item);
-    el.onclick = handleClick;
-    el.ontouchend = (e) => {
-      e.preventDefault();
-      handleClick();
-    };
-    
-    field.appendChild(el);
-  });
-}
-
-function isOverlapping(x, y, positions, minDistance) {
-  for (const pos of positions) {
-    const dx = x - pos.x;
-    const dy = y - pos.y;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-    if (distance < minDistance) return true;
-  }
-  return false;
-}
-
-function handleFootprintClick(el, item) {
-  if (el.classList.contains('removed')) return;
-  
-  if (item.type === 'danger') {
-    // 정답 - 발자국 제거
-    el.classList.add('removed');
-    playSound('correct');
-    
-    gameState.footprintsRemaining--;
-    updateFootprintCount();
-    
-    // 점수 계산 (빠를수록 높은 점수)
-    const elapsed = (Date.now() - gameState.waveStartTime) / 1000;
-    const timeBonus = Math.max(10, 50 - Math.floor(elapsed));
-    const score = 50 + timeBonus;
-    
-    gameState.stage4Score += score;
-    gameState.scoreBreakdown.stage4 += score;
-    addScore(score);
-    addXP(5);
-    
-    // 웨이브 클리어 체크
-    if (gameState.footprintsRemaining <= 0) {
-      setTimeout(() => {
-        if (gameState.currentWave < 3) {
-          showToast(`✨ ${waveConfig[gameState.currentWave - 1].label} 클리어!`, 'success');
-          setTimeout(() => startWave(gameState.currentWave + 1), 1000);
-        } else {
-          // Stage 4 완료
-          showToast(`🎉 Final Stage 클리어!`, 'success');
-          addXP(50);
-          setTimeout(() => endGame(), 1500);
-        }
-      }, 300);
-    }
-    
-  } else {
-    // 오답 - 안전한 것 클릭
-    el.classList.add('wrong-click');
-    playSound('wrong');
-    takeDamage(10);
-    addScore(-100);
-    gameState.scoreBreakdown.penalty += 100;
-    
-    showToast(`❌ ${item.name}은(는) 안전해요!`, 'error');
-    
-    setTimeout(() => {
-      el.classList.remove('wrong-click');
-    }, 300);
-  }
-}
-
-function updateFootprintCount() {
-  const countEl = document.getElementById('footprint-count');
-  countEl.textContent = `남은: ${gameState.footprintsRemaining}`;
-}
-
-// ==================== GAME END & RESULTS ====================
-function endGame() {
-  stopTimer();
-  
-  const elapsed = getElapsedTime();
-  const timeStr = formatTime(elapsed);
-  const date = new Date().toLocaleDateString('ko-KR');
-  
-  const timeBonus = Math.max(0, (300 - elapsed) * 10);
-  gameState.score += timeBonus;
-  gameState.scoreBreakdown.timeBonus = timeBonus;
-  
-  showToast(`⏱️ 시간 보너스 +${timeBonus}점`, 'success');
-
-  document.getElementById('result-name').textContent = gameState.playerName;
-  document.getElementById('result-level').textContent = `Lv. ${gameState.level}`;
-  document.getElementById('result-score').textContent = gameState.score;
-  document.getElementById('result-time').textContent = timeStr;
-  
-  // 점수 계산 내역 표시
-  displayScoreBreakdown();
-  
-  saveToLocalStorage(gameState.playerName, gameState.level, gameState.score, timeStr, date);
-  buildLeaderboard();
-  
-  showScreen('result-screen');
-}
-
-function displayScoreBreakdown() {
-  const breakdown = gameState.scoreBreakdown;
-  const container = document.getElementById('score-breakdown');
-  
-  const items = [
-    { label: '🔍 Stage 1 (위험 요소 탐색)', value: breakdown.stage1, color: 'text-purple-300' },
-    { label: '❓ Stage 2 (상황 판단 퀴즈)', value: breakdown.stage2, color: 'text-blue-300' },
-    { label: '⌨️ Stage 3 (보안 서약 타이핑)', value: breakdown.stage3, color: 'text-cyan-300' },
-    { label: '🧹 Stage 4 (디지털 발자국 지우기)', value: breakdown.stage4, color: 'text-orange-300' },
-    { label: '⏱️ 시간 보너스', value: breakdown.timeBonus, color: 'text-green-300' },
-    { label: '❌ 실수 패널티', value: -breakdown.penalty, color: 'text-red-400' }
-  ];
-  
-  container.innerHTML = items.map(item => `
-    <div class="flex justify-between ${item.color}">
-      <span>${item.label}</span>
-      <span class="font-mono">${item.value >= 0 ? '+' : ''}${item.value}</span>
-    </div>
-  `).join('');
-  
-  document.getElementById('score-total').textContent = gameState.score;
-}
-
-function saveToLocalStorage(name, level, score, time, date) {
-  const historyKey = 'dfh_history_v1';
-  let history = [];
-  try {
-    const stored = localStorage.getItem(historyKey);
-    if (stored) history = JSON.parse(stored);
-  } catch (e) { console.error(e); }
-
-  history.push({ name, level, score, time, date });
-  localStorage.setItem(historyKey, JSON.stringify(history));
-}
-
-function buildLeaderboard() {
-  const historyKey = 'dfh_history_v1';
-  let userHistory = [];
-  try {
-    const stored = localStorage.getItem(historyKey);
-    if (stored) userHistory = JSON.parse(stored);
-  } catch (e) { console.error(e); }
-
-  let allData = [
-    ...npcData.map(d => ({ ...d, isPlayer: false })),
-    ...userHistory.map(d => ({ ...d, isPlayer: true }))
-  ];
-  
-  allData.sort((a, b) => b.score - a.score);
-  allData = allData.slice(0, 10);
-  
-  const container = document.getElementById('leaderboard');
-  container.innerHTML = '';
-  
-  if (allData.length === 0) {
-    container.innerHTML = '<div class="text-center text-gray-500 py-4">기록이 없습니다.</div>';
-    return;
+      </section>
+    </div>`;
   }
 
-  allData.forEach((data, index) => {
-    const rank = index + 1;
-    const medal = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `${rank}`;
-    
-    const row = document.createElement('div');
-    row.className = `leaderboard-row flex items-center gap-2 md:gap-4 p-2 md:p-3 rounded-lg ${data.isPlayer ? 'player' : 'bg-gray-900/30'}`;
-    row.innerHTML = `
-      <div class="w-7 md:w-8 text-center font-bold ${rank <= 3 ? 'text-xl md:text-2xl' : 'text-gray-400 text-sm'}">${medal}</div>
-      <div class="flex-1 truncate font-medium text-sm md:text-base ${data.isPlayer ? 'text-purple-300' : 'text-gray-300'}">${data.name}</div>
-      <div class="text-yellow-400 text-xs md:text-sm">Lv.${data.level}</div>
-      <div class="text-green-400 font-bold w-14 md:w-16 text-right text-sm md:text-base">${data.score}</div>
-      <div class="text-cyan-400 text-xs w-11 md:w-12 text-right hidden sm:block">${data.time}</div>
-    `;
-    container.appendChild(row);
-  });
-}
-
-// ==================== IMAGE SAVE ====================
-function saveAsImage() {
-  const element = document.getElementById('certificate-area');
-  const btnContainer = document.getElementById('action-buttons');
-  
-  if(btnContainer) btnContainer.style.display = 'none';
-  
-  html2canvas(element, {
-    backgroundColor: '#0f0f1a',
-    scale: 2,
-    logging: false,
-    useCORS: true
-  }).then(canvas => {
-    if(btnContainer) btnContainer.style.display = 'flex';
-    
-    const link = document.createElement('a');
-    link.download = `디지털발자국히어로즈_${gameState.playerName}_${Date.now()}.jpg`;
-    link.href = canvas.toDataURL('image/jpeg', 0.9);
-    link.click();
-    
-    showToast('📸 이미지가 저장되었습니다!', 'success');
-  }).catch(err => {
-    console.error(err);
-    if(btnContainer) btnContainer.style.display = 'flex';
-    showToast('이미지 저장 중 오류가 발생했습니다.', 'error');
-  });
-}
-
-// ==================== GAME START & RESET ====================
-function startGame() {
-  const nameInput = document.getElementById('player-name');
-  const name = nameInput.value.trim();
-  
-  if (!name) {
-    showToast('이름을 입력해주세요!', 'error');
-    nameInput.focus();
-    return;
+  function begin() {
+    const raw = $('#nick').value.trim();
+    nick = raw || E.nickname();
+    beginAgain();
   }
-  
-  // Reset
-  gameState.playerName = name;
-  gameState.level = 1;
-  gameState.xp = 0;
-  gameState.score = 0;
-  gameState.hp = 100;
-  gameState.startTime = null;
-  gameState.endTime = null;
-  gameState.currentStage = 0;
-  gameState.stage1Found = 0;
-  gameState.quizIndex = 0;
-  gameState.quizCorrect = 0;
-  gameState.quizAttempts = 0;
-  gameState.currentWave = 0;
-  gameState.footprintsRemaining = 0;
-  gameState.stage4Score = 0;
-  gameState.scoreBreakdown = {
-    stage1: 0,
-    stage2: 0,
-    stage3: 0,
-    stage4: 0,
-    timeBonus: 0,
-    penalty: 0
-  };
-  
-  playSound('click');
-  showScreen('game-screen');
-  updateHUD();
-  startTimer();
-  initStage1();
-}
+  function count(b) {
+    const { found } = E.inspect(b);
+    return `<span class="counter">${icon('lock')}<b>${found}</b> / ${b.goal}<span class="sr">개 숨김</span></span>`;
+  }
+  function feedback(b, isProfile) {
+    const { done } = E.inspect(b);
+    const last = b.items[b.last];
+    const finalRound = run.round === run.rounds.length - 1;
+    const label = isProfile ? '대화 열기' : finalRound ? '결과 보기' : '다음 판';
+    const message = !last ? (isProfile ? '숨길 정보를 누르면 자물쇠가 잠겨.' : '공개하면 안 될 게시물 3개를 눌러 봐.') :
+      done ? isProfile ? '세 가지를 다 숨겼어!' :
+        finalRound ? '모든 게시물을 확인했어!' : '세 가지를 다 숨겼어!' : last.reason;
+    return `<div class="board-note ${done ? 'complete' : ''}">
+      <span>${icon(done ? 'check' : 'light')}${message}</span>${done ? stepButton(label) : ''}
+    </div>`;
+  }
+  function profile() {
+    const b = run.profile;
+    const { done } = E.inspect(b);
+    return `<section class="scene profile">
+      <div class="mission-title"><h1 tabindex="-1">나를 찾을 <em>단서 3개</em>를 숨겨 봐</h1>${count(b)}</div>
+      <div class="profile-box panel">
+        <div class="profile-id dots">
+          <div class="profile-face"><img src="assets/shoe.svg" alt=""><span>${icon(done ? 'lock' : 'globe')}</span></div>
+          <strong>${clean(run.name)}</strong>
+          <p>${done ? '개인정보를 숨겼어!' : '누구나 볼 수 있는 프로필'}</p>
+        </div>
+        <div class="fields">
+          ${b.items.map((item, i) => {
+            const selected = b.selected.includes(i);
+            const hidden = selected && item.hide;
+            const kept = (selected || done) && !hidden;
+            return `<button type="button" class="field ${hidden ? 'hidden' : kept ? 'kept' : ''}" data-act="item"
+              data-i="${i}" ${done || selected ? 'disabled' : ''}>
+              ${icon(item.icon)}<span class="label">${item.label}</span>
+              <strong>${hidden ? '나만 보기' : item.text}</strong>
+              <span class="visibility">${icon(hidden ? 'lock' : 'eye')}<span class="${kept ? '' : 'sr'}">${hidden ? '숨김' : kept ? '공개 유지' : '전체 공개'}</span></span></button>`;
+          }).join('')}
+        </div>
+      </div>${feedback(b, true)}
+    </section>`;
+  }
 
-function restartGame() {
-  document.getElementById('player-name').value = '';
-  showScreen('login-screen');
-}
+  function inbox() {
+    const { first, retried } = E.stats(run);
+    return `<aside class="inbox" aria-label="대화 순서">
+      <div class="inbox-title"><strong>우리 반 메신저</strong><span>${first + retried} / ${run.chats.length} 해결</span></div>
+      <ol>${run.chats.map((c, i) => {
+        const current = i === run.cursor;
+        const status = c.solved ? (c.picks.length > 1 ? '다시 맞힘' : '처음에 맞힘') : current ? '대화 중' : '새 메시지';
+        return `<li ${current ? 'aria-current="step"' : ''}>
+          <button class="contact" data-act="contact" data-i="${i}" aria-label="${c.name} · ${status}${c.solved ? ' · 다시 보기' : ''}" ${current ? 'disabled' : ''}>
+          <div class="avatar">${A[c.id]}</div>
+          <span class="preview"><b>${c.name}</b><span>${c.message}</span></span>
+          ${c.solved ? `<span class="badge ${c.picks.length > 1 ? 'again' : ''}">${icon(c.picks.length > 1 ? 'retry' : 'check')}</span>` :
+            `<span class="unread">${current ? icon('chevron') : ''}</span>`}
+          </button></li>`;
+      }).join('')}</ol>
+      <div class="tally"><span>${icon('check')}처음에 ${first}</span><span>${icon('retry')}다시 ${retried}</span></div>
+    </aside>`;
+  }
+  function chatView() {
+    const c = run.chats[run.cursor];
+    const pick = c.options[c.picks.at(-1)];
+    const isFriend = c.id === 'friend' || c.id === 'family';
+    const visual = c.sticker === 'selfie' ?
+      `<div class="selfie" role="img" aria-label="공원에서 나비와 토리가 같이 찍은 사진">${A.selfie}</div>` :
+      `<span class="chat-sticker">${A[c.sticker]}</span>`;
+    const after = c.pending ? `${isFriend ? `<div class="sent bubble">${pick.action}</div>` :
+      `<div class="chosen-action"><small>내가 한 행동</small><strong>${pick.action}</strong></div>`}
+      <div class="incoming follow"><span class="avatar">${isFriend ? A[c.id] : A.shield}</span>
+      <div class="bubble">${!isFriend ? '<small>선택의 결과</small>' : ''}${pick.reply}</div></div>` : '';
+    const done = run.chats.filter(chat => chat.solved).length;
+    const next = done === run.chats.length ? '약속 쓰기' : '다음 대화';
+    const choices = `<div class="answers"><h2>${pick ? '다시 선택해 봐' : isFriend ? '뭐라고 답할까?' : '어떻게 할까?'}</h2>
+      ${c.options.map((option, i) => `<button class="answer" data-act="answer" data-i="${i}" ${c.picks.includes(i) ? 'disabled' : ''}>
+        <span>${i + 1}</span><b>${option.action}</b>${icon(c.picks.includes(i) ? 'close' : 'chevron')}</button>`).join('')}</div>`;
+    return `<section class="scene messenger panel">
+      ${inbox()}
+      <article class="thread ${c.pending ? 'answered' : ''}">
+        <div class="chat-top"><div class="avatar">${A[c.id]}</div><h1 tabindex="-1">${c.name}</h1>
+          <span>${c.who}</span><small>${icon('chat')}연습 대화</small><b>${done} / ${run.chats.length} 해결</b>
+        </div>
+        <div class="stream">
+          <div class="incoming original"><span class="avatar">${A[c.id]}</span>
+            <div class="media-text">${visual}<div class="bubble">${c.message}</div></div>
+          </div>
+          ${after}
+        </div>
+        ${!c.pending ? choices : `<div class="reaction ${c.solved ? 'success' : 'care'}">
+          <div><h2 tabindex="-1">${icon(c.solved ? 'check' : 'retry')}${c.solved ? c.picks.length === 1 ? '한 번에 해결했어!' : '다시 골라 해결했어!' : '다른 방법을 찾아볼까?'}</h2><p>${c.tip}</p></div>
+          ${c.solved ? stepButton(next) : `<button class="primary" data-act="retry">${icon('retry')}다시 고르기</button>`}
+        </div>`}
+      </article>
+    </section>`;
+  }
 
-// ==================== INITIALIZATION ====================
-function init() {
-  const startBtn = document.getElementById('start-btn');
-  const restartBtn = document.getElementById('restart-btn');
-  const saveImgBtn = document.getElementById('save-img-btn');
-  const modalCloseBtn = document.getElementById('modal-close-btn');
-  
-  startBtn.addEventListener('click', startGame);
-  startBtn.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    startGame();
-  });
-  
-  restartBtn.addEventListener('click', restartGame);
-  restartBtn.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    restartGame();
-  });
-  
-  saveImgBtn.addEventListener('click', saveAsImage);
-  saveImgBtn.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    saveAsImage();
-  });
-  
-  // 모달 X 버튼
-  modalCloseBtn.addEventListener('click', closeLearnModal);
-  modalCloseBtn.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    closeLearnModal();
-  });
-  
-  document.getElementById('player-name').addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      startGame();
-    }
-  });
-  
-  document.body.addEventListener('touchmove', (e) => {
-    if (e.target.closest('.scroll-container') || e.target.closest('.stage-content') || e.target.closest('.learn-modal-content')) {
+  const parts = D.pledge.split(' ');
+  const tileOrder = [2, 0, 3, 1];
+  function pledge() {
+    const correct = run.signed;
+    return `<section class="scene promise">
+      <div class="mission-title"><h1 tabindex="-1">${correct ? '나와의 약속을 완성했어!' : '내 정보를 지키는 약속을 써 봐'}</h1></div>
+      <div class="paper panel ${correct ? 'signed' : ''}">
+        <div class="paper-head">${A.shield}<div><b>${clean(run.name)}</b>의 약속</div>
+          ${!correct ? `<button class="switch" data-act="mode">${tiles ? icon('keyboard') + '직접 쓰기' : icon('grid') + '낱말로 쓰기'}</button>` : ''}</div>
+        <div class="sample" aria-label="${D.pledge}">${Array.from(D.pledge).map(x => `<span aria-hidden="true">${x}</span>`).join('')}</div>
+        ${correct ? `<div class="stamp">${icon('check')}약속 완료</div>` :
+          tiles ? `<div class="tile-entry" aria-label="내가 고른 낱말">
+            <span>${tiles.map(i => parts[i]).join(' ') || '낱말을 순서대로 눌러 봐'}</span>
+            <button data-act="erase" aria-label="마지막 낱말 지우기" ${tiles.length ? '' : 'disabled'}>${icon('eraser')}</button></div>
+            <div class="tile-row">${tileOrder.map(i => `<button data-act="word" data-i="${i}" ${tiles.includes(i) ? 'disabled' : ''}>${parts[i]}</button>`).join('')}</div>` :
+          `<input id="promise" lang="ko" type="text" maxlength="32" value="${clean(draft)}" placeholder="여기에 따라 써 봐" aria-label="내 정보는 내가 지킨다 따라 쓰기" aria-describedby="writing-tip" spellcheck="false" autocomplete="off">`}
+        ${!correct ? '<div id="writing-tip"></div>' : ''}
+      </div>${correct ? stepButton('발자국 정리하기') : ''}
+    </section>`;
+  }
+  function updateWriting(finished = true) {
+    const text = tiles ? tiles.map(i => parts[i]).join(' ') : $('#promise').value.normalize('NFC');
+    if (!tiles) draft = text;
+    if (finished && E.sign(run, text)) {
+      play('win');
+      render();
       return;
     }
-    e.preventDefault();
-  }, { passive: false });
-}
+    let first = 0;
+    while (first < text.length && text[first] === D.pledge[first]) first++;
+    const error = first < text.length && finished;
+    document.querySelectorAll('.sample span').forEach((span, index) => {
+      span.className = index < first ? 'written' : index === first ? error ? 'mistype' : 'here' : '';
+    });
+    $('#writing-tip').textContent = error ?
+      (tiles ? '낱말 순서를 확인해 봐. 뒤에서부터 지울 수 있어.' :
+        first === D.pledge.length ? '맨 뒤에 글자가 더 있어.' : D.pledge[first] === ' ' ?
+          '표시한 자리를 한 칸 띄어 봐.' : `표시한 곳을 ‘${D.pledge[first]}’로 고쳐 봐.`) :
+      tiles ? '' : text === D.pledge ? '다 썼어! 엔터키를 눌러 봐.' : '띄어쓰기까지 똑같이 쓰면 완성이야.';
+  }
+  function cleanup() {
+    const b = run.rounds[run.round];
+    const { done } = E.inspect(b);
+    return `<section class="scene cleanup">
+      <div class="mission-title"><h1 tabindex="-1"><span class="round">${run.round + 1} / 3판</span> 어떤 발자국을 <em>숨길까?</em></h1>${count(b)}</div>
+      <div class="posts">
+        ${b.items.map((post, i) => {
+          const selected = b.selected.includes(i);
+          const hidden = selected && post.hide;
+          const kept = (selected || done) && !post.hide;
+          return `<button class="post ${hidden ? 'hidden' : kept ? 'kept' : ''}" data-act="item" data-i="${i}" ${selected || done ? 'disabled' : ''}>
+            <div class="post-img">${A[post.art]}</div>
+            <strong>${post.text}</strong>
+            <span>${icon(hidden ? 'lock' : kept ? 'eye' : 'globe')}${hidden ? '숨겼어' : kept ? '공개 유지' : '전체 공개'}</span></button>`;
+        }).join('')}
+      </div>${feedback(b, false)}
+    </section>`;
+  }
 
-// DOM 로드 후 초기화
-document.addEventListener('DOMContentLoaded', init);
+  function results() {
+    const stats = E.stats(run);
+    return `<section class="scene results">
+      <div class="result-card panel">
+        <div class="prize dots">
+          <p><b>${clean(run.name)}</b> 히어로</p>
+          <h1 tabindex="-1">미션 <em>완료!</em></h1>
+          <img src="assets/shoe.svg" width="595" height="385" alt="">
+          <strong>${stats.score}<small>점</small></strong>
+          <button class="score-link" data-act="score">${icon('clock')}${stats.time} <span>점수 자세히</span>${icon('chevron')}</button>
+        </div>
+        <div class="summary">
+          <h2>내가 남긴 다섯 발자국</h2>
+          <div class="print-list">${run.chats.map((c, i) => `<button data-act="review" data-i="${i}" class="${c.picks.length > 1 ? 'again' : 'first'}"
+            aria-label="${c.name} 대화 다시 보기, ${c.picks.length > 1 ? '다시 맞힘' : '처음에 맞힘'}">${sole(c.picks.length > 1 ? 'retry' : 'yes')}<span>${c.name}</span></button>`).join('')}</div>
+          <div class="stats-row"><span>${icon('check')}처음에 맞힘 <b>${stats.first}개</b></span>
+            <span>${icon('retry')}다시 맞힘 <b>${stats.retried}개</b></span></div>
+          <p>처음에 맞힌 비율 <strong>${stats.percent}%</strong> · 대화에서 틀린 횟수 <strong>${stats.wrong}번</strong></p>
+          <button class="primary" data-act="download">${icon('down')}결과 이미지 저장</button>
+          <div class="result-links"><button data-act="review">${icon('chat')}대화 다시 보기</button>
+            <button data-act="again">${icon('retry')}한 번 더</button></div>
+          <p class="save-info" role="status">${run.recorded ? '이 브라우저에 기록을 남겼어.' : '이 브라우저에는 기록이 안 남아. 이미지로 저장해 줘.'}</p>
+        </div>
+      </div>
+    </section>`;
+  }
+  const views = { profile, chat: chatView, pledge, cleanup, result: results };
+  function focusElement(el, scroll = false) {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (scroll) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > innerHeight || rect.top < 0) el.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  function render(focus = 'heading') {
+    const stage = run?.stage || 'home';
+    document.body.dataset.view = stage;
+    $('#policies').hidden = !!run;
+    if (run && stage === 'result' && !run.recorded) E.save(storage, run);
+    app.innerHTML = run ? header() + views[stage]() : landing();
+    if (stage === 'pledge' && !run.signed) updateWriting(false);
+    if (focus === 'heading') {
+      window.scrollTo(0, 0);
+      focusElement($('h1'));
+    } else if (focus) focusElement($(focus), true);
+  }
+
+  function modal(title, html, wide = false) {
+    if (!popup.open) lastFocus = document.activeElement;
+    popup.className = wide ? 'wide' : '';
+    popup.innerHTML = `<header><h2 id="popup-title" tabindex="-1">${title}</h2>${control('close', 'close', '닫기')}</header>
+      <div class="detail">${html}</div>`;
+    if (!popup.open) popup.showModal();
+    popup.scrollTop = 0;
+    focusElement($('#popup-title'));
+  }
+  function help() {
+    const items = [
+      ['eye', '프로필', '나를 알아낼 수 있는 정보 3개를 눌러 숨겨 봐.'],
+      ['chat', '대화', '메시지를 읽고 답이나 행동을 골라. 실제로 전송되지는 않아.'],
+      ['pencil', '약속', '약속을 따라 써 봐. 낱말을 순서대로 눌러도 돼.'],
+      ['globe', '발자국', '게시물 6개 중 공개하면 안 될 3개를 찾아. 모두 세 판이야.']
+    ];
+    modal('게임 방법', `<p>인터넷에 남긴 글이나 사진을 <strong>디지털 발자국</strong>이라고 해.</p>
+      <ol class="how">${items.map(([symbol, title, line]) => `<li>${icon(symbol)}<div><b>${title}</b>${line}</div></li>`).join('')}</ol>
+      <p class="sub">시간은 점수에 들어가지 않아. 천천히 골라도 돼.</p>
+      <button class="primary" data-act="close">알겠어</button>`);
+  }
+  function historyView(legacy = false) {
+    const list = E.records(storage, legacy)?.reverse().sort((a, b) => b.score - a.score).slice(0, 10);
+    const rows = list?.map((r, i) =>
+      `<tr><td>${list.findIndex(x => x.score === r.score) + 1}</td><th scope="row">${clean(r.name)}</th><td>${r.score}</td><td>${clean(r.time)}</td><td>${clean(r.date)}</td></tr>`).join('');
+    modal('이 기기의 기록', `<div class="tabs">
+      <button data-act="history" aria-pressed="${!legacy}">지금 게임</button>
+      <button data-act="old" aria-pressed="${legacy}">이전 게임</button></div>
+      <p class="sub">${legacy ? '이전 점수는 시간 보너스를 포함해. 높은 점수 10개까지 보여 줘.' : '이 브라우저에서 마친 최근 10번의 기록이야. 같은 기기를 쓰는 친구도 볼 수 있어.'}</p>
+      ${rows ? `<table><thead><tr><th>순위</th><th>별명</th><th>점수</th><th>시간</th><th>날짜</th></tr></thead>
+      <tbody>${rows}</tbody></table>` : `<p class="empty">${!list ? '이 브라우저에서 기록을 읽을 수 없어.' : '아직 기록이 없어.'}</p>`}`, true);
+  }
+  function breakdown() {
+    const s = E.stats(run);
+    modal('내 점수', `<ul class="breakdown">${s.parts.map(p => `<li>${p.name}<span><b>${p.score}</b> / ${p.max}점</span></li>`).join('')}
+        <li><b>합계</b><b>${s.score} / 100점</b></li></ul>
+      <p>대화는 처음에 맞히면 10점, 다시 맞히면 5점이야.</p>
+      <p>프로필과 발자국에서 공개해도 되는 걸 고르면 하나에 1점씩 빠져.</p>
+      <p>전체 미션에서 잘못 고른 횟수는 <b>${s.mistakes}번</b>이야. 시간은 점수에 들어가지 않아.</p>`);
+  }
+  function review(index) {
+    const chats = run.chats.filter(c => c.solved);
+    const i = Number.isInteger(index) ? index : Math.max(0, chats.findIndex(c => c.picks.length > 1));
+    const c = chats[i];
+    modal('대화 다시 보기', `<div class="review-tabs">${chats.map((p, j) =>
+      `<button aria-label="${p.name} 대화" aria-pressed="${i === j}" data-act="review" data-i="${j}">${A[p.id]}</button>`).join('')}</div>
+      <h3>${c.topic}</h3><p>${c.name} · ${c.message}</p>
+      <ol class="recap">${c.picks.map((id, j) => {
+        const o = c.options[id];
+        return `<li><small>${j + 1}번째 선택${o.safe ? ' · 해결' : ''}</small>
+          <b>${o.action}</b><span>${o.reply}</span></li>`;
+      }).join('')}</ol><p class="takeaway">${c.tip}</p>`, true);
+  }
+  function reset() {
+    run = null;
+    nick = E.nickname();
+    render();
+  }
+  async function download(button) {
+    if (saving) return;
+    const message = $('.save-info');
+    saving = true;
+    button.disabled = true;
+    try {
+      await window.saveHeroCertificate(run);
+      message.textContent = '결과를 JPG로 만들었어. 다운로드를 확인해 봐.';
+    } catch {
+      message.textContent = '이미지를 만들지 못했어. 다시 시도해 줘.';
+    } finally {
+      button.disabled = false;
+      saving = false;
+    }
+  }
+
+  function chooseItem(index) {
+    if (!E.mark(run, index)) return;
+    const b = E.currentBoard(run);
+    const { done, found } = E.inspect(b);
+    const item = b.items[index];
+    const order = b.items.map((_, i) => (index + 1 + i) % b.items.length);
+    const next = order.find(i => !b.selected.includes(i));
+    const moved = document.activeElement.matches(':focus-visible');
+    play(done ? 'win' : item.hide ? 'hit' : 'try');
+    render(done ? '[data-act="next"]' : moved ? `[data-act="item"][data-i="${next}"]` : null);
+    announce(`${item.reason} ${b.goal}개 중 ${found}개를 숨겼어.`);
+  }
+  function act(event) {
+    const btn = event.target.closest('button[data-act]');
+    if (!btn || btn.disabled) return;
+    const i = Number(btn.dataset.i);
+    switch (btn.dataset.act) {
+      case 'start': if (!run) begin(); break;
+      case 'help': help(); break;
+      case 'sound':
+        sound = !sound;
+        play('click');
+        btn.outerHTML = audioButton();
+        focusElement($('[data-act="sound"]'));
+        announce(sound ? '소리를 켰어.' : '소리를 껐어.');
+        break;
+      case 'history': historyView(); break;
+      case 'old': historyView(true); break;
+      case 'close': popup.close(); break;
+      case 'home':
+        if (run.stage === 'result') reset();
+        else modal('첫 화면으로 갈까?', `<p>진행 중인 미션은 저장되지 않아.</p>
+          <div class="confirm"><button data-act="leave">첫 화면으로</button>
+          <button class="primary" data-act="close">계속하기</button></div>`);
+        break;
+      case 'leave': popup.close(); reset(); break;
+      case 'random': {
+        const el = $('#nick');
+        let next = E.nickname();
+        if (next === el.value) next = next === '힘센별' ? '날쌘별' : '힘센별';
+        el.value = nick = next;
+        play('click');
+        announce('새 별명은 ' + next);
+        break;
+      }
+      case 'item': chooseItem(i); break;
+      case 'contact':
+        if (run.chats[i].solved) review(run.chats.filter(c => c.solved).indexOf(run.chats[i]));
+        else if (E.openChat(run, i)) render();
+        break;
+      case 'answer':
+        if (E.reply(run, i)) {
+          const c = run.chats[run.cursor];
+          play(c.solved ? 'hit' : 'try');
+          render('.reaction h2');
+          announce(c.options[i].reply + ' ' + c.tip);
+        }
+        break;
+      case 'retry':
+        if (E.retry(run)) render('.answer:not(:disabled)');
+        break;
+      case 'next':
+        if (E.advance(run)) {
+          play(run.stage === 'result' ? 'win' : 'click');
+          render();
+        }
+        break;
+      case 'mode':
+        tiles = tiles ? null : [];
+        composing = false;
+        render(tiles ? '[data-act="word"]' : '#promise');
+        break;
+      case 'word':
+      case 'erase':
+        if (!tiles || run.signed) break;
+        if (Number.isInteger(i) && !tiles.includes(i)) tiles.push(i);
+        else if (Number.isNaN(i)) tiles.pop();
+        if (E.sign(run, tiles.map(j => parts[j]).join(' '))) {
+          play('win');
+          render();
+        } else {
+          play('click');
+          render(tiles.length === parts.length ? '[data-act="erase"]' : '[data-act="word"]:not(:disabled)');
+          updateWriting();
+          announce(tiles.map(j => parts[j]).join(' ') + ' ' + $('#writing-tip').textContent);
+        }
+        break;
+      case 'score': breakdown(); break;
+      case 'review': review(i); break;
+      case 'download': download(btn); break;
+      case 'again': beginAgain(); break;
+    }
+  }
+  function beginAgain() {
+    run = E.begin(nick, { previous });
+    previous = run.chats.map(c => c.variant);
+    tiles = null;
+    draft = '';
+    composing = false;
+    play();
+    render();
+  }
+  app.addEventListener('compositionstart', e => {
+    if (e.target.id === 'promise') composing = true;
+  });
+  app.addEventListener('compositionend', e => {
+    if (e.target.id !== 'promise' || !e.target.isConnected) return;
+    composing = false;
+    updateWriting();
+  });
+  app.addEventListener('input', e => {
+    if (e.target.id === 'promise' && e.target.isConnected) updateWriting(!composing && !e.isComposing);
+  });
+  app.addEventListener('click', act);
+  popup.addEventListener('click', event => {
+    if (event.target === popup) {
+      const b = popup.getBoundingClientRect();
+      if (event.clientX < b.left || event.clientX > b.right || event.clientY < b.top || event.clientY > b.bottom) popup.close();
+    } else act(event);
+  });
+  popup.addEventListener('close', () => {
+    if (lastFocus?.isConnected) focusElement(lastFocus);
+    popup.replaceChildren();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.isComposing || $('dialog[open]')) return;
+    if (!run && event.target.id === 'nick' && event.key === 'Enter' && event.keyCode !== 229) {
+      event.preventDefault();
+      begin();
+    }
+    if (run?.stage === 'chat' && /^[1-3]$/.test(event.key)) {
+      const button = $(`[data-act="answer"][data-i="${Number(event.key) - 1}"]`);
+      if (button && !button.disabled) button.click();
+    }
+  });
+  render(null);
+})();
